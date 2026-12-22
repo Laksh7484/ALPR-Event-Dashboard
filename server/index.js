@@ -45,10 +45,12 @@ const dbConfig = {
   ssl: process.env.DB_SSL === 'true' ? {
     rejectUnauthorized: false
   } : false,
-  max: 5,
-  min: 0,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 60000,
+  max: 10,
+  min: 1,
+  idleTimeoutMillis: 300000,
+  connectionTimeoutMillis: 10000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10000,
 };
 
 console.log('Database configuration:', {
@@ -136,12 +138,15 @@ async function queryWithRetry(queryText, params = [], maxRetries = 2) {
       lastError = error;
 
       // Only retry on connection/timeout errors
-      const isRetryable = error.message && (
-        error.message.includes('Connection terminated') ||
-        error.message.includes('timeout exceeded') ||
-        error.message.includes('ECONNRESET') ||
-        error.code === 'ECONNRESET'
-      );
+      const isRetryable =
+        error.code === 'ECONNRESET' ||
+        error.code === 'EAI_AGAIN' ||
+        (error.message && (
+          error.message.includes('Connection terminated') ||
+          error.message.includes('timeout exceeded') ||
+          error.message.includes('ECONNRESET') ||
+          error.message.includes('EAI_AGAIN')
+        ));
 
       if (isRetryable && attempt < maxRetries) {
         console.warn(`Query failed (attempt ${attempt + 1}/${maxRetries + 1}), retrying...`);
@@ -226,7 +231,18 @@ async function initializeDatabase() {
     await queryWithRetry(`CREATE INDEX IF NOT EXISTS idx_alpr_timestamp ON ${fullTableName}(timestamp)`);
     await queryWithRetry(`CREATE INDEX IF NOT EXISTS idx_alpr_plate_tag ON ${fullTableName}(plate_tag)`);
     await queryWithRetry(`CREATE INDEX IF NOT EXISTS idx_alpr_camera_timestamp ON ${fullTableName}(camera_name, timestamp)`);
-    await queryWithRetry(`CREATE INDEX IF NOT EXISTS idx_alpr_metadata_gin ON ${fullTableName} USING GIN (metadata jsonb_path_ops)`);
+    const metadataTypeRes = await queryWithRetry(
+      `SELECT data_type FROM information_schema.columns
+       WHERE table_name = $1
+         AND column_name = 'metadata'
+         AND ($2::text IS NULL OR table_schema = $2)`,
+      [tableName, schemaName]
+    );
+    if (metadataTypeRes.rows[0]?.data_type === 'jsonb') {
+      await queryWithRetry(`CREATE INDEX IF NOT EXISTS idx_alpr_metadata_gin ON ${fullTableName} USING GIN (metadata jsonb_path_ops)`);
+    } else {
+      console.log(`Skipping idx_alpr_metadata_gin: metadata column type is '${metadataTypeRes.rows[0]?.data_type || 'unknown'}' (not jsonb)`);
+    }
 
     console.log('✓ Performance indexes created successfully');
   } catch (error) {
@@ -1869,13 +1885,52 @@ async function sendHealthAlert(errorMsg) {
   }
 }
 
-// Background Health Monitor (self-check every 5 minutes)
-setInterval(async () => {
-  try {
-    const dbCheck = await pool.query('SELECT 1');
-    if (dbCheck) {
-      healthFailCount = 0; // Reset on success
+// Helper: run SELECT 1 with strict timeout and retry so brief DB/DNS blips recover within 15s
+async function checkDbHealthWithRetry({ timeoutMs = 5000, maxRetries = 1, retryDelayMs = 500 } = {}) {
+  let lastError;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let timer;
+    try {
+      const queryPromise = pool.query('SELECT 1');
+      // Prevent unhandled rejection if timeoutPromise wins the race
+      queryPromise.catch(() => {});
+
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Health check DB query timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      });
+
+      await Promise.race([queryPromise, timeoutPromise]);
+      return { ok: true, attempts: attempt + 1 };
+    } catch (error) {
+      lastError = error;
+      if (attempt < maxRetries) {
+        console.warn(`Health check DB ping failed (attempt ${attempt + 1}/${maxRetries + 1}): ${error.message}. Retrying...`);
+        await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+      }
+    } finally {
+      clearTimeout(timer);
     }
+  }
+
+  throw lastError;
+}
+
+// Background Health Monitor
+let isHealthChecking = false;
+
+const runHealthMonitor = async () => {
+  if (isHealthChecking) {
+    console.warn('Skipping scheduled health check: previous check still running');
+    return;
+  }
+  isHealthChecking = true;
+
+  try {
+    await checkDbHealthWithRetry({ timeoutMs: 5000, maxRetries: 1, retryDelayMs: 500 });
+    healthFailCount = 0; // Reset on success
   } catch (error) {
     healthFailCount++;
     console.error(`Health check failed (${healthFailCount}/${MAX_FAIL_COUNT}):`, error.message);
@@ -1883,20 +1938,29 @@ setInterval(async () => {
     if (healthFailCount >= MAX_FAIL_COUNT) {
       await sendHealthAlert(error.message);
     }
+  } finally {
+    isHealthChecking = false;
   }
-}, 1000 * 60 * 2); // Check every 2 minutes (Alert within 4 mins)
+};
+
+// Run immediately on startup
+runHealthMonitor();
+
+// Then run on interval (Check every 2 minutes)
+setInterval(runHealthMonitor, 1000 * 60 * 2);
 
 // Health check endpoint
 app.get('/api/health', async (req, res) => {
   try {
     const start = Date.now();
-    await pool.query('SELECT 1');
+    const result = await checkDbHealthWithRetry({ timeoutMs: 5000, maxRetries: 1, retryDelayMs: 500 });
     const dbLatency = Date.now() - start;
 
     res.json({
       status: 'ok',
       database: 'connected',
       latency: `${dbLatency}ms`,
+      attempts: result.attempts,
       timestamp: new Date().toISOString(),
       uptime: process.uptime()
     });
