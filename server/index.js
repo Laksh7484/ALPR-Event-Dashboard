@@ -301,18 +301,15 @@ async function getCachedData(cacheKey) {
         if (!isRefreshing && timeSinceLastRefreshAttempt > REFRESH_COOLDOWN) {
           console.log(`Cache for '${cacheKey}' is stale (${ageInHours.toFixed(1)}h old). Triggering background refresh...`);
 
-          // Trigger background refresh (fire and forget)
-          isRefreshing = true;
+          // Trigger background refresh (fire and forget); fetchAndCacheData manages isRefreshing/lastRefreshTime
           fetchAndCacheData()
-            .then(() => {
-              console.log('✨ Background lazy refresh completed successfully');
-              isRefreshing = false;
-              lastRefreshTime = Date.now();
+            .then((ok) => {
+              if (ok) {
+                console.log('✨ Background lazy refresh completed successfully');
+              }
             })
             .catch(err => {
               console.error('❌ Background lazy refresh failed:', err);
-              isRefreshing = false;
-              lastRefreshTime = Date.now(); // Set time to prevent immediate retry loop
             });
         }
       }
@@ -350,9 +347,38 @@ async function setCachedData(cacheKey, data) {
   }
 }
 
-// Fetch and cache all API data
+// Check if all required cache keys exist and are fresher than maxAgeHours
+async function isCacheFresh(maxAgeHours = 24) {
+  try {
+    const requiredKeys = ['kpis', 'cameras', 'car_makes'];
+    const result = await queryWithRetry(
+      `SELECT cache_key, last_updated FROM alpr_data.api_cache WHERE cache_key = ANY($1::text[])`,
+      [requiredKeys]
+    );
+    if (result.rows.length < requiredKeys.length) {
+      return false;
+    }
+    const maxAgeMs = maxAgeHours * 60 * 60 * 1000;
+    const now = Date.now();
+    return result.rows.every(row => {
+      const updatedMs = new Date(row.last_updated).getTime();
+      return !Number.isNaN(updatedMs) && (now - updatedMs) < maxAgeMs;
+    });
+  } catch (error) {
+    console.warn('Could not check cache freshness:', error.message);
+    return false;
+  }
+}
+
+// Fetch and cache all API data (sequential queries to avoid spiking AWS RDS load)
 async function fetchAndCacheData() {
-  console.log('\\n🔄 Starting scheduled cache refresh...');
+  if (isRefreshing) {
+    console.log('Cache refresh already in progress, skipping duplicate trigger.');
+    return false;
+  }
+
+  isRefreshing = true;
+  console.log('\n🔄 Starting scheduled cache refresh...');
   const startTime = Date.now();
 
   try {
@@ -360,22 +386,22 @@ async function fetchAndCacheData() {
     const schemaName = process.env.DB_SCHEMA ? sanitizeIdentifier(process.env.DB_SCHEMA) : null;
     const fullTableName = schemaName ? `${schemaName}.${tableName}` : tableName;
 
-    // Fetch KPIs data
-    console.log('  Fetching KPIs...');
-    const totalQuery = `SELECT COUNT(*) as total FROM ${fullTableName}`;
-    const camerasQuery = `
-      SELECT COUNT(DISTINCT camera_name) as total
+    // Fetch cameras first (reuses cameras.length for KPI activeCameras to avoid duplicate full-table scan)
+    console.log('  Fetching cameras...');
+    const camerasQueryResult = await queryWithRetry(`
+      SELECT DISTINCT camera_name 
       FROM ${fullTableName}
       WHERE camera_name IS NOT NULL
-    `;
+      ORDER BY camera_name ASC
+    `);
+    const cameras = camerasQueryResult.rows.map(row => row.camera_name);
+    await setCachedData('cameras', cameras);
 
-    const [totalResult, camerasResult] = await Promise.all([
-      queryWithRetry(totalQuery),
-      queryWithRetry(camerasQuery)
-    ]);
-
+    // Fetch KPIs data (sequentially after cameras query)
+    console.log('  Fetching KPIs...');
+    const totalResult = await queryWithRetry(`SELECT COUNT(*) as total FROM ${fullTableName}`);
     const totalDetections = parseInt(totalResult.rows[0].total) || 0;
-    const activeCameras = parseInt(camerasResult.rows[0].total) || 0;
+    const activeCameras = cameras.length;
 
     const kpisData = [
       {
@@ -392,17 +418,6 @@ async function fetchAndCacheData() {
       }
     ];
     await setCachedData('kpis', kpisData);
-
-    // Fetch cameras data
-    console.log('  Fetching cameras...');
-    const camerasQueryResult = await queryWithRetry(`
-      SELECT DISTINCT camera_name 
-      FROM ${fullTableName}
-      WHERE camera_name IS NOT NULL
-      ORDER BY camera_name ASC
-    `);
-    const cameras = camerasQueryResult.rows.map(row => row.camera_name);
-    await setCachedData('cameras', cameras);
 
     // Fetch car makes data
     console.log('  Fetching car makes...');
@@ -431,12 +446,15 @@ async function fetchAndCacheData() {
     console.log(`✅ Cache refresh completed in ${duration}ms`);
     console.log(`   - KPIs: ${kpisData.length} items`);
     console.log(`   - Cameras: ${cameras.length} items`);
-    console.log(`   - Car Makes: ${makes.length} items\\n`);
+    console.log(`   - Car Makes: ${makes.length} items\n`);
 
     return true;
   } catch (error) {
     console.error('❌ Error during cache refresh:', error);
     return false;
+  } finally {
+    isRefreshing = false;
+    lastRefreshTime = Date.now();
   }
 }
 
@@ -1885,31 +1903,57 @@ async function sendHealthAlert(errorMsg) {
   }
 }
 
-// Helper: run SELECT 1 with strict timeout and retry so brief DB/DNS blips recover within 15s
-async function checkDbHealthWithRetry({ timeoutMs = 5000, maxRetries = 1, retryDelayMs = 500 } = {}) {
+// Helper: run SELECT 1 with bounded timeout (8s default, under the 15s external monitor limit).
+// Retries once ONLY on connection/socket/DNS errors, not slow timeouts, so we don't pile load onto a sluggish DB.
+async function checkDbHealthWithRetry({ timeoutMs = 8000, maxRetries = 1, retryDelayMs = 500 } = {}) {
   let lastError;
+  const deadline = Date.now() + 12000; // Always finish well before the 15s external monitor timeout
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     let timer;
+    let timedOut = false;
+    const remainingMs = deadline - Date.now();
+    const attemptTimeoutMs = Math.max(1000, Math.min(timeoutMs, remainingMs));
+
     try {
       const queryPromise = pool.query('SELECT 1');
-      // Prevent unhandled rejection if timeoutPromise wins the race
-      queryPromise.catch(() => {});
+      // Prevent unhandled rejection if timeout wins the race, and log the underlying pg error
+      queryPromise.catch((err) => {
+        if (timedOut) {
+          console.warn(`Late DB health query error (${err.code || 'no-code'}): ${err.message}`);
+        }
+      });
 
       const timeoutPromise = new Promise((_, reject) => {
         timer = setTimeout(() => {
-          reject(new Error(`Health check DB query timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
+          timedOut = true;
+          reject(new Error(`Health check DB query timed out after ${attemptTimeoutMs}ms`));
+        }, attemptTimeoutMs);
       });
 
       await Promise.race([queryPromise, timeoutPromise]);
       return { ok: true, attempts: attempt + 1 };
     } catch (error) {
       lastError = error;
-      if (attempt < maxRetries) {
+      const isConnectionError = !timedOut && (
+        error.code === 'ECONNRESET' ||
+        error.code === 'EAI_AGAIN' ||
+        error.code === 'ETIMEDOUT' ||
+        error.code === 'ECONNREFUSED' ||
+        (error.message && (
+          error.message.includes('Connection terminated') ||
+          error.message.includes('ECONNRESET') ||
+          error.message.includes('EAI_AGAIN')
+        ))
+      );
+
+      if (isConnectionError && attempt < maxRetries && (deadline - Date.now()) > (retryDelayMs + 1500)) {
         console.warn(`Health check DB ping failed (attempt ${attempt + 1}/${maxRetries + 1}): ${error.message}. Retrying...`);
         await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+        continue;
       }
+
+      break;
     } finally {
       clearTimeout(timer);
     }
@@ -1929,7 +1973,7 @@ const runHealthMonitor = async () => {
   isHealthChecking = true;
 
   try {
-    await checkDbHealthWithRetry({ timeoutMs: 5000, maxRetries: 1, retryDelayMs: 500 });
+    await checkDbHealthWithRetry({ timeoutMs: 8000, maxRetries: 1, retryDelayMs: 500 });
     healthFailCount = 0; // Reset on success
   } catch (error) {
     healthFailCount++;
@@ -1953,7 +1997,7 @@ setInterval(runHealthMonitor, 1000 * 60 * 2);
 app.get('/api/health', async (req, res) => {
   try {
     const start = Date.now();
-    const result = await checkDbHealthWithRetry({ timeoutMs: 5000, maxRetries: 1, retryDelayMs: 500 });
+    const result = await checkDbHealthWithRetry({ timeoutMs: 8000, maxRetries: 1, retryDelayMs: 500 });
     const dbLatency = Date.now() - start;
 
     res.json({
@@ -1981,11 +2025,16 @@ app.listen(PORT, '0.0.0.0', async () => {
     await initializeDatabase();
     await initializeCacheTable();
 
-    // Run initial cache population in background (non-blocking)
-    console.log('\n📦 Populating cache in background...');
-    fetchAndCacheData().catch(err => {
-      console.error('Initial cache population failed, will retry at 2:00 AM:', err.message);
-    });
+    // Skip heavy full-table cache refresh on restart if existing cache is still fresh (<24h)
+    const cacheFresh = await isCacheFresh(24);
+    if (cacheFresh) {
+      console.log('✓ Existing cache is fresh (<24h), skipping startup cache refresh');
+    } else {
+      console.log('\n📦 Cache missing or stale, populating cache in background...');
+      fetchAndCacheData().catch(err => {
+        console.error('Initial cache population failed, will retry at 2:00 AM:', err.message);
+      });
+    }
 
     // Schedule daily cache refresh at 2:00 AM
     // Using cron format: minute hour day month dayOfWeek
