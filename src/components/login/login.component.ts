@@ -3,6 +3,7 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
 import { AuthService } from '../../services/auth.service';
+import { HealthService } from '../../services/health.service';
 
 type LoginStep = 'email' | 'otp' | 'signup';
 type Mode = 'login' | 'signup';
@@ -24,14 +25,35 @@ export class LoginComponent {
   success = signal('');
   otpSent = signal(false);
 
+  // Allowed email domains
+  private allowedDomains = [
+    'platesmart.com',
+    'skilljourney.in',
+    'adepttechnology.com',
+    'scmproducts.com'
+  ];
+
   constructor(
     private authService: AuthService,
+    private healthService: HealthService,
     private router: Router
-  ) { }
+  ) {
+    // Check system health on load
+    this.healthService.checkHealth().subscribe(status => {
+      if (status.status !== 'ok') {
+        this.error.set('System is currently experiencing issues. Login may be unavailable.');
+      }
+    });
+  }
 
   isValidEmail(email: string): boolean {
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     return emailRegex.test(email);
+  }
+
+  isAllowedDomain(email: string): boolean {
+    const domain = email.split('@')[1]?.toLowerCase();
+    return this.allowedDomains.includes(domain);
   }
 
   async onEmailSubmit() {
@@ -40,6 +62,11 @@ export class LoginComponent {
 
     if (!this.isValidEmail(this.email())) {
       this.error.set('Please enter a valid email address');
+      return;
+    }
+
+    if (!this.isAllowedDomain(this.email())) {
+      this.error.set('Access restricted. Only users from authorized organizations can login.');
       return;
     }
 
